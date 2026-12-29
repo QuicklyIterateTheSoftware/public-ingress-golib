@@ -1,20 +1,70 @@
-# This repository
+# public-ingress-golib
 
-> Replace this file with a description of what this component is and does.
+Go library for publishing paths at the public ingress (`public-ingress-goservice`)
+and sharing the `public-ingress/1` control and status wire protocol across the
+ingress, claiming services, and status askers (`qits-deployments`).
 
-This is a **component repository** of a qits project. It was created blank and attached to its
-project's wrapper repository as a submodule, at `components/<component>/<repository>` — the
-directory says which component it belongs to, and its name tells a reader the role it plays
-(`-service`, `-daemon`, `-frontend`, `-app`, `-cli`, `-oci`, `-javalib`/`-jslib`). The name decides
-nothing: what kind of component it is is stated in `.config/qits/repository.yml`
-(`repository: { archetype: DAEMON }`) or when it is created.
+## Usage
 
-The wrapper is the project: a repository that is not one of its `.gitmodules` entries is not part of
-the project, and reconciling the wrapper is what puts a stray one back.
+1. Declare the `https` paths in the service's `.config/qits/endpoints.yml`. A
+   claim is all or nothing, and a path counts only once approved and carried in
+   the workload certificate.
+2. Run `Serve` beside the service's own HTTP server, with its workload
+   certificate:
 
-## Files
+   ```go
+   workload := &trust.Workload{URL: trust.WorkloadURL(), Tokens: tokens}
+   go workload.Run(ctx)
+   go func() {
+   	if err := publicingress.Serve(ctx, publicingress.Options{
+   		Prefixes: []string{"/myapp/public"},
+   		Handler:  publicHandler,
+   		Workload: workload,
+   		Version:  version,
+   	}); err != nil {
+   		log.Error("public ingress registration did not start", "error", err)
+   	}
+   }()
+   ```
 
-- `.config/qits/repository.yml` — this repository's qits configuration: its actions and bootstrap
-  chain. It is read in-container per workspace from your branch's checkout, so editing it is an
-  ordinary commit.
-- `.gitignore` — build output and local state, per language. Add yours as the component grows.
+## Behaviour
+
+- **Deployer variables**: `QITS_PUBLIC_ENDPOINT_HOST` (`<project>.public.<domain>`)
+  and `QITS_PUBLIC_ENDPOINT_PORT` (`443` or `8443`). When both are unset,
+  `Serve` logs one INFO line and returns `nil`. When only one is set or either
+  is invalid, `Serve` returns an error immediately.
+- **Session**: TLS 1.3 on the public port with ALPN `public-ingress/1`, verified
+  against the system roots (or `Options.Roots`) and authenticated by the
+  workload client certificate (never a platform bearer), followed by yamux with
+  the service as the yamux client.
+- **Control stream**: JSON lines (`claim`, `release`, `issuer-keys`, `ended`,
+  `status`; `claimed`, `refused`, `goaway`, `revoked`, `status` answer).
+  Status answers use `StatusMessage` so client-sent `Message` lines never
+  unmarshal status fields.
+- **Host forwarding**: `Handler` sees the host and port the client named in
+  `Host` and `X-Forwarded-Host` when it matches the closed allowlist
+  (`<project>.public.<domain>`, plus `public.qits.<domain>` for project `qits`,
+  in lower case, with no port, `:443` stripped, or `:8443`). Any other `Host`
+  becomes the deployer's host and port. Setting `Options.PublicHost` overrides
+  this for every request.
+- **Hostile-edge guard**: `guard.go` and `framelimit.go` enforce canonical
+  paths inside claimed prefixes, strict header and cookie allowlisting (dropping
+  `Authorization` and platform cookies), bounded header/body sizes, stream caps,
+  timeouts, and yamux ping/reset/write limits.
+- **Download-key issuers**: Pass `Options.Issuer` (`PublicKeys`, `Ended`, and
+  `Issuer.End`). On each session, the ended backlog is sent before
+  `issuer-keys` so a restarted ingress knows every ended key before verifying
+  any key of the issuer.
+- **Reconnect and logging**: Transient drops of a claimed session log at INFO.
+  Failed claim attempts log INFO once and escalate to WARN once after 90 s,
+  resetting on recovery.
+- **Graceful shutdown**: On context cancellation, each session sends `release`,
+  keeps accepting for `ReleaseGrace` (default 1 s), drains running requests up
+  to `DrainTimeout` (default 20 s), and closes.
+
+## Module path
+
+The module path is `qits.<QITS_DOMAIN>/public-ingress-golib`. The domain is
+written in `go.mod` only (`modulepath_test.go` enforces this). This module
+depends only on the Go standard library and `github.com/hashicorp/yamux`, with
+zero dependency on `qits-integrations-golib`.
