@@ -332,6 +332,9 @@ type claimer struct {
 	// addresses are those dialled now; a session elsewhere is at an address
 	// that is gone.
 	addresses []netip.Addr
+	// outages are the times without a claim, by the address dialled; the zero
+	// Addr is the one by name (sessionhost.go).
+	outages map[netip.Addr]outage
 }
 
 // target is where a loop dials.
@@ -354,7 +357,9 @@ type held struct {
 	// all sessions count together then.
 	at      netip.Addr
 	claimed bool
-	leaving bool // it had its goaway
+	leaving bool     // it had its goaway
+	watched bool     // a loop waits for its events
+	ended   *outcome // how it ended, once it did
 }
 
 // track adds a session and closes the oldest at its address beyond
@@ -411,11 +416,20 @@ func (c *claimer) untrack(h *held) {
 	}
 }
 
-// takeOver is the newest open session at addr that had no goaway, or nil. By
-// name (the zero Addr) any address will do.
+// takeOver gives a loop the session at addr that serves already, or nil.
 func (c *claimer) takeOver(addr netip.Addr) *held {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	h := c.serving(addr)
+	if h != nil {
+		h.watched = true
+	}
+	return h
+}
+
+// serving is the newest open session at addr that had no goaway, or nil. By
+// name (the zero Addr) any address will do. mu is held.
+func (c *claimer) serving(addr netip.Addr) *held {
 	for _, h := range slices.Backward(c.live) {
 		if !h.leaving && (!addr.IsValid() || h.at == addr) {
 			return h
@@ -425,7 +439,11 @@ func (c *claimer) takeOver(addr netip.Addr) *held {
 }
 
 // servingAt reports whether a session that a loop would take over is at addr.
-func (c *claimer) servingAt(addr netip.Addr) bool { return c.takeOver(addr) != nil }
+func (c *claimer) servingAt(addr netip.Addr) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.serving(addr) != nil
+}
 
 // holdsClaim reports whether any session holds a claim, also one that had its
 // goaway.
@@ -501,7 +519,7 @@ func newClaimer(opts Options) (*claimer, error) {
 		resolver = net.DefaultResolver
 	}
 	return &claimer{opts: opts, instance: instance, addr: opts.Address, log: log, extra: extra, gate: g,
-		resolver: resolver, lookupEvery: lookupInterval}, nil
+		resolver: resolver, lookupEvery: lookupInterval, outages: map[netip.Addr]outage{}}, nil
 }
 
 // outcome is what a session reports to its loop: a goaway while it still serves,
@@ -518,16 +536,10 @@ type outcome struct {
 func (c *claimer) run(ctx context.Context) {
 	defer c.wg.Wait()
 	if c.sessionHost == "" {
-		c.loop(ctx, ctx, target{dial: c.addr, log: c.log}, &outage{})
+		c.loop(ctx, ctx, target{dial: c.addr, log: c.log})
 		return
 	}
 	c.supervise(ctx)
-}
-
-// outage is the time without a claim of one loop, and what was said of it.
-type outage struct {
-	since  time.Time
-	warned bool
 }
 
 // loop keeps one session at one target that is not stopping: it dials one, and
@@ -541,7 +553,7 @@ type outage struct {
 // It begins with a session that is there already, if any. When dialling ends,
 // loop returns and stops a dial or a backoff under way; its sessions live
 // until ctx ends.
-func (c *claimer) loop(ctx, dialling context.Context, to target, out *outage) {
+func (c *claimer) loop(ctx, dialling context.Context, to target) {
 	initialBackoff := c.firstBackoff
 	if initialBackoff <= 0 {
 		initialBackoff = firstBackoff
@@ -550,40 +562,41 @@ func (c *claimer) loop(ctx, dialling context.Context, to target, out *outage) {
 	if grace <= 0 {
 		grace = noClaimWarnGrace
 	}
-	nowFn := c.now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
 	backoff := initialBackoff
 	var lastDrop time.Time
 	h := c.takeOver(to.addr)
 	for {
 		if h == nil {
-			h = &held{started: nowFn(), events: make(chan outcome, 2)}
+			h = &held{started: c.clock(), events: make(chan outcome, 2), watched: true}
 			c.wg.Add(1)
 			go func(h *held) {
 				defer c.wg.Done()
 				claimed, err := c.hold(ctx, dialling, to, h, func() { h.events <- outcome{goaway: true} })
-				h.events <- outcome{claimed: claimed, err: err}
+				c.end(h, outcome{claimed: claimed, err: err})
 			}(h)
 		}
 		started := h.started
 		var o outcome
 		select {
 		case <-dialling.Done():
+			c.unwatch(h)
 			return
 		case o = <-h.events:
 		}
 		if dialling.Err() != nil {
+			c.unwatch(h)
 			return
 		}
+		if o.goaway {
+			c.unwatch(h)
+		}
 		h = nil
-		now := nowFn()
+		now := c.clock()
 		if (o.goaway || o.claimed) && now.Sub(started) >= maxBackoff {
 			backoff = initialBackoff
 		}
 		if o.goaway || o.claimed {
-			*out = outage{}
+			c.outageOver(to.addr)
 		}
 		if o.goaway {
 			to.log.Info("the public-ingress task is stopping; dialling a new session after the backoff, the old one serves until it ends", "backoff", backoff)
@@ -596,12 +609,11 @@ func (c *claimer) loop(ctx, dialling context.Context, to target, out *outage) {
 				to.log.Info("the session with public-ingress ended; dialling again with backoff", "reason", o.err, "backoff", backoff)
 			}
 		case o.err != nil:
-			if out.since.IsZero() {
-				out.since = now
+			began, warn, since := c.stillOut(to.addr, now, grace)
+			if began {
 				to.log.Info("no claim on public-ingress; dialling again with backoff. Said once until a claim succeeds.", "error", o.err)
-			} else if !out.warned && now.Sub(out.since) >= grace {
-				out.warned = true
-				to.log.Warn("still no claim on public-ingress; check that public-ingress is up and this service's endpoints.yml prefixes are approved", "error", o.err, "since", out.since)
+			} else if warn {
+				to.log.Warn("still no claim on public-ingress; check that public-ingress is up and this service's endpoints.yml prefixes are approved", "error", o.err, "since", since)
 			}
 		}
 		select {
@@ -770,6 +782,10 @@ func (c *claimer) hold(ctx, dialling context.Context, to target, h *held, goaway
 				claimed = true
 				c.mu.Lock()
 				h.claimed, h.leaving = true, early
+				// Here too: no loop may be watching any more. By name any
+				// ingress would do, so that outage is over as well.
+				delete(c.outages, h.at)
+				delete(c.outages, netip.Addr{})
 				c.mu.Unlock()
 				log.Info("claimed public prefixes", "publicIngressTask", cut(m.Task))
 			case OpRefused:

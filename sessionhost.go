@@ -30,6 +30,8 @@ const (
 	maxSessionsInAll = maxAddresses * MaxSessions
 	lookupInterval   = 30 * time.Second
 	lookupTimeout    = 5 * time.Second
+	// outageMemory is how long the outage of an address that is gone is kept.
+	outageMemory = 10 * time.Minute
 )
 
 // Resolver looks up the IPv4 addresses of QITS_PUBLIC_SESSION_HOST; a
@@ -93,9 +95,8 @@ type supervisor struct {
 }
 
 type runningLoop struct {
-	stop   context.CancelFunc
-	done   chan struct{}
-	outage outage // to be read after done
+	stop context.CancelFunc
+	done chan struct{}
 }
 
 // supervise looks the session host up, now and every lookupInterval, until
@@ -170,6 +171,9 @@ func (s *supervisor) choose(addrs []netip.Addr) []netip.Addr {
 // register makes the loops those of addrs. A loop that is there already is
 // not touched.
 func (s *supervisor) register(ctx context.Context, addrs []netip.Addr) {
+	// First, so that a session that ends from now on is known to be at an
+	// address that is gone.
+	s.c.setAddresses(addrs)
 	var last outage
 	for a, l := range s.loops {
 		if slices.Contains(addrs, a) {
@@ -179,7 +183,9 @@ func (s *supervisor) register(ctx context.Context, addrs []netip.Addr) {
 		l.stop()
 		<-l.done
 		delete(s.loops, a)
-		last = l.outage
+		if o := s.c.pauseOutage(a); o.longerThan(last, s.c.clock()) {
+			last = o
+		}
 		if a.IsValid() {
 			s.c.log.Info("the public ingress has left an address; it is not dialled again, and a session there serves until that ingress ends it", "address", a.String())
 		}
@@ -187,7 +193,6 @@ func (s *supervisor) register(ctx context.Context, addrs []netip.Addr) {
 	if s.c.holdsClaim() || len(s.loops) > 0 {
 		last = outage{}
 	}
-	s.c.setAddresses(addrs)
 	for _, a := range addrs {
 		if _, ok := s.loops[a]; ok {
 			continue
@@ -198,17 +203,138 @@ func (s *supervisor) register(ctx context.Context, addrs []netip.Addr) {
 			to.log.Info("registering at an address of the public ingress", "sessionHost", s.c.sessionHost)
 		}
 		dialling, stop := context.WithCancel(ctx)
-		// An outage goes on when all that changed is how the ingress is
-		// dialled; else its WARN would never come while the lookups flap.
-		l := &runningLoop{stop: stop, done: make(chan struct{}), outage: last}
+		s.c.resumeOutage(a, last)
+		l := &runningLoop{stop: stop, done: make(chan struct{})}
 		s.loops[a] = l
 		s.c.wg.Add(1)
 		go func() {
 			defer s.c.wg.Done()
 			defer close(l.done)
-			s.c.loop(ctx, dialling, to, &l.outage)
+			s.c.loop(ctx, dialling, to)
 		}()
 	}
+}
+
+// outage is the time without a claim at one address, and what was said of it.
+// It goes on when the address comes back, or when all that changed is how the
+// ingress is dialled; else its WARN would never come while the lookups flap.
+// The time in which the address was gone does not count.
+type outage struct {
+	since  time.Time
+	left   time.Time // when the address went; zero while it is dialled
+	away   time.Duration
+	warned bool
+}
+
+func (o outage) lasted(now time.Time) time.Duration { return now.Sub(o.since) - o.away }
+
+// longerThan: the zero outage is none, and shorter than any.
+func (o outage) longerThan(p outage, now time.Time) bool {
+	return !o.since.IsZero() && (p.since.IsZero() || o.lasted(now) > p.lasted(now))
+}
+
+// stillOut counts a failure at addr: whether an outage began with it, or its
+// WARN is due now, and since when it lasts.
+func (c *claimer) stillOut(addr netip.Addr, now time.Time, grace time.Duration) (began, warn bool, since time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	o, goesOn := c.outages[addr]
+	if !goesOn {
+		o.since = now
+	}
+	warn = !o.warned && o.lasted(now) >= grace
+	o.warned = o.warned || warn
+	c.outages[addr] = o
+	return !goesOn, warn, o.since
+}
+
+func (c *claimer) outageOver(addr netip.Addr) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.outages, addr)
+}
+
+// pauseOutage keeps the outage of an address that is not dialled any more, and
+// gives it as it was, or the zero one.
+func (c *claimer) pauseOutage(addr netip.Addr) outage {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	o, ok := c.outages[addr]
+	if ok {
+		paused := o
+		paused.left = c.clock()
+		c.outages[addr] = paused
+	}
+	return o
+}
+
+// resumeOutage goes on with the outage addr had before it went, or with
+// inherited if that is longer. It forgets those that are too old.
+func (c *claimer) resumeOutage(addr netip.Addr, inherited outage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.clock()
+	for a, o := range c.outages {
+		if !o.left.IsZero() && now.Sub(o.left) > outageMemory {
+			delete(c.outages, a)
+		}
+	}
+	o := c.outages[addr]
+	if !o.left.IsZero() {
+		o.away += now.Sub(o.left)
+		o.left = time.Time{}
+	}
+	if inherited.longerThan(o, now) {
+		o = inherited
+	}
+	if !o.since.IsZero() {
+		c.outages[addr] = o
+	}
+}
+
+// end reports the end of a session: to the loop that watches it, or, at an
+// address that is gone, to the log.
+func (c *claimer) end(h *held, o outcome) {
+	c.mu.Lock()
+	h.ended = &o
+	unseen := !h.watched && c.gone(h)
+	c.mu.Unlock()
+	h.events <- o
+	if unseen {
+		c.logEndWhereGone(h, o)
+	}
+}
+
+// unwatch is called by a loop that reads no more events of h. If h has ended
+// already, end left it to the loop to say so.
+func (c *claimer) unwatch(h *held) {
+	c.mu.Lock()
+	h.watched = false
+	o := h.ended
+	unseen := o != nil && c.gone(h)
+	c.mu.Unlock()
+	if unseen {
+		c.logEndWhereGone(h, *o)
+	}
+}
+
+// gone reports whether h is at an address that is gone; mu is held. While the
+// ingress is dialled by name, none is.
+func (c *claimer) gone(h *held) bool {
+	return h.at.IsValid() && !slices.Contains(c.addresses, h.at) && !slices.Contains(c.addresses, netip.Addr{})
+}
+
+func (c *claimer) logEndWhereGone(h *held, o outcome) {
+	if o.claimed && o.err != nil {
+		c.log.Info("the session at an address that the public ingress has left ended; it is not dialled again", "address", h.at.String(), "reason", o.err)
+	}
+}
+
+func (c *claimer) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 // remoteAddr is the IP address at the other end of conn, or the zero Addr.

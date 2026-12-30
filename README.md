@@ -47,7 +47,8 @@ ingress, claiming services, and status askers (`qits-deployments`).
   - When a later lookup fails, the last addresses stay. Only when no session
     holds a claim is the public host name dialled again.
   - An address that is gone is not dialled again; its session serves until that
-    ingress ends it. If the address comes back, that session is used again.
+    ingress ends it, which is logged at INFO. If the address comes back, that
+    session is used again.
   - Of more than two addresses, those in use are kept, then the lowest are
     taken, with one WARN.
   - `Options.Resolver` replaces `net.DefaultResolver` for these lookups, for
@@ -84,7 +85,8 @@ ingress, claiming services, and status askers (`qits-deployments`).
 - **Reconnect and logging**: Transient drops of a claimed session log at INFO.
   Failed claim attempts log INFO once and escalate to WARN once after 90 s,
   resetting on recovery. With a session host this holds for each address, and
-  the lines carry it as `address`.
+  the lines carry it as `address`. The 90 s go on when an address leaves the
+  lookups and comes back within 10 minutes; the time between does not count.
 - **Graceful shutdown**: On context cancellation, all sessions at the same time
   send `release`, keep accepting for `ReleaseGrace` (default 1 s), drain
   running requests up to `DrainTimeout` (default 20 s), and close.

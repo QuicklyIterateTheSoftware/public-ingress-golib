@@ -885,6 +885,201 @@ func TestAnOutageGoesOnWhenTheNameResolves(t *testing.T) {
 	}
 }
 
+// timed starts the service with a clock that the test moves.
+func (r *rig) timed() (clock *atomic.Int64) {
+	r.t.Helper()
+	c, err := claimerFromEnv(r.opts)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	clock = &atomic.Int64{}
+	c.addr, c.lookupEvery, c.firstBackoff = "127.0.0.1:1", 10*time.Millisecond, 5*time.Millisecond
+	c.now = func() time.Time { return time.Unix(1_800_000_000+clock.Load(), 0) }
+	r.run(c)
+	return clock
+}
+
+// attempts waits for n more claims at f: the outcome of all but the last is
+// known.
+func (r *rig) attempts(f *fakeIngress, n int32) {
+	r.t.Helper()
+	from := f.claims.Load()
+	eventually(r.t, "more claims at "+f.addr, func() bool { return f.claims.Load() >= from+n })
+}
+
+// claimed waits until the service itself has read n grants: a session that
+// ends before is one without a claim.
+func (r *rig) claimed(n int) {
+	r.t.Helper()
+	eventually(r.t, "the grants read", func() bool { return r.said("claimed public prefixes") >= n })
+}
+
+const (
+	noClaimYet   = "no claim on public-ingress; dialling"
+	stillNoClaim = "still no claim"
+)
+
+func TestTheOutageOfAnAddressThatComesAndGoesReachesItsWarn(t *testing.T) {
+	r := newRig(t, ipA, ipB)
+	a, b := r.ingress(ipA), r.ingress(ipB)
+	b.refuse.Store(true)
+	r.answer(ipA, ipB)
+	clock := r.timed()
+	r.one(a)
+	eventually(t, "the first failure", func() bool { return r.said(noClaimYet) == 1 })
+	flap := func() {
+		r.change(ipA)
+		clock.Add(300) // it does not count: nobody dials
+		r.change(ipA, ipB)
+		r.attempts(b, 2)
+	}
+	for range 2 {
+		clock.Add(40)
+		r.attempts(b, 2)
+		flap()
+	}
+	if r.said(stillNoClaim) != 0 {
+		t.Fatalf("a WARN after 80 s of dialling: %s", r.logs)
+	}
+	clock.Add(10)
+	eventually(t, "the WARN after 90 s of dialling", func() bool { return r.said(stillNoClaim) == 1 })
+	flap()
+	clock.Add(100)
+	r.attempts(b, 2)
+	if r.said(stillNoClaim) != 1 || r.said(noClaimYet) != 1 {
+		t.Fatalf("one outage was said more than once: %s", r.logs)
+	}
+}
+
+func TestTheOutageOfAnAddressEndsWithItsClaimOrWhenItIsLongGone(t *testing.T) {
+	for name, between := range map[string]func(r *rig, b *fakeIngress, clock *atomic.Int64){
+		"a claim": func(r *rig, b *fakeIngress, _ *atomic.Int64) {
+			b.refuse.Store(false)
+			s := r.one(b)
+			r.claimed(2)
+			r.change(ipA) // no loop sees how the session ends
+			b.refuse.Store(true)
+			closeSession(s)
+			eventually(r.t, "the session gone", func() bool { return len(b.granted()) == 0 })
+		},
+		"long gone": func(r *rig, _ *fakeIngress, clock *atomic.Int64) {
+			r.change(ipA)
+			clock.Add(int64(outageMemory/time.Second) + 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, ipA, ipB)
+			a, b := r.ingress(ipA), r.ingress(ipB)
+			b.refuse.Store(true)
+			r.answer(ipA, ipB)
+			clock := r.timed()
+			r.one(a)
+			eventually(t, "the first failure", func() bool { return r.said(noClaimYet) == 1 })
+			clock.Add(80)
+			between(r, b, clock)
+			r.change(ipA, ipB)
+			eventually(t, "a new outage", func() bool { return r.said(noClaimYet) == 2 })
+			clock.Add(80)
+			r.attempts(b, 2)
+			if r.said(stillNoClaim) != 0 {
+				t.Fatalf("the old outage went on: %s", r.logs)
+			}
+		})
+	}
+}
+
+func TestTheEndOfASessionAtAnAddressThatIsGoneIsLoggedOnce(t *testing.T) {
+	const ended = "the session at an address that the public ingress has left ended"
+	for _, name := range []string{"serving", "a goaway after the address went", "a goaway before"} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, ipA, ipB)
+			a, b := r.ingress(ipA), r.ingress(ipB)
+			r.answer(ipA, ipB)
+			r.start("127.0.0.1:1")
+			s := r.one(a)
+			r.one(b)
+			r.claimed(2)
+			if name == "a goaway before" {
+				a.goawayKeepGranting()
+				r.claimed(3)
+			}
+			r.change(ipB)
+			if name == "a goaway after the address went" {
+				a.goaway()
+			}
+			r.lookups(3)
+			if r.said(ended) != 0 {
+				t.Fatalf("said while it serves: %s", r.logs)
+			}
+			closeSession(s)
+			eventually(t, "the end in the log", func() bool { return r.said(ended) == 1 })
+			r.quiet()
+			if r.said(ended) != 1 || r.said("the session with public-ingress ended") != 0 {
+				t.Fatalf("not said once: %s", r.logs)
+			}
+			if !strings.Contains(r.logs.String()[strings.Index(r.logs.String(), ended):], "address="+ipA) {
+				t.Fatalf("the line does not name the address: %s", r.logs)
+			}
+		})
+	}
+	t.Run("not at one that stays, nor at the end of the service", func(t *testing.T) {
+		r := newRig(t, ipA, ipB)
+		a, b := r.ingress(ipA), r.ingress(ipB)
+		r.answer(ipA, ipB)
+		r.start("127.0.0.1:1")
+		s := r.one(a)
+		r.one(b)
+		r.claimed(2)
+		closeSession(s)
+		eventually(t, "the usual line", func() bool { return r.said("the session with public-ingress ended") == 1 })
+		r.one(a)
+		r.change(ipA)
+		r.stop()
+		if r.said(ended) != 0 {
+			t.Fatalf("%s", r.logs)
+		}
+	})
+}
+
+// The loop of an address stops at any moment around the end of its session:
+// either it or the session itself says the end.
+func TestTheEndIsLoggedOnceInWhicheverOrderTheLoopStops(t *testing.T) {
+	const ended = "the session at an address that the public ingress has left ended"
+	lost := outcome{claimed: true, err: errors.New("lost")}
+	for name, c := range map[string]struct {
+		dialled string
+		o       outcome
+		said    int
+	}{
+		"gone":                 {ipB, lost, 1},
+		"still dialled":        {ipA, lost, 0},
+		"by name":              {"", lost, 0},
+		"it never had a claim": {ipB, outcome{err: errLookup}, 0},
+		"the service ends":     {ipB, outcome{claimed: true}, 0},
+	} {
+		for _, endFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, end first %v", name, endFirst), func(t *testing.T) {
+				logs := &lockedBuffer{}
+				cl := &claimer{log: slog.New(slog.NewTextHandler(logs, nil)), addresses: []netip.Addr{{}}}
+				if c.dialled != "" {
+					cl.addresses = ips(c.dialled)
+				}
+				h := &held{at: netip.MustParseAddr(ipA), events: make(chan outcome, 2), watched: true}
+				if endFirst {
+					cl.end(h, c.o)
+					cl.unwatch(h)
+				} else {
+					cl.unwatch(h)
+					cl.end(h, c.o)
+				}
+				if n := strings.Count(logs.String(), ended); n != c.said {
+					t.Fatalf("said %d times, want %d: %s", n, c.said, logs)
+				}
+			})
+		}
+	}
+}
+
 func TestTheDefaultResolverAndTempo(t *testing.T) {
 	r := newRig(t, ipA)
 	r.opts.Resolver = nil
