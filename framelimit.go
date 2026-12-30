@@ -15,6 +15,8 @@ package publicingress
 //     once, when the entry ends (RST either way, or FIN both ways) and the
 //     server is done with the stream (Done, after its handler returned),
 //     or when the connection closes for a stream the server never took.
+//     Once it closed no stream is admitted: a frame read just before could
+//     else take a slot that nothing gives back.
 //  4. An admitted stream, and a stream this side opens (the control
 //     stream), hold at most yamux's window, 256 KiB. yamux ends the session
 //     if public-ingress sends past it; only public-ingress can.
@@ -151,6 +153,7 @@ type limited struct {
 	last    time.Time
 	streams map[uint32]*tracked
 	slots   map[uint32]*tracked // entries holding a slot, ended or not
+	closed  bool                // Close gave the slots back: admit nothing more
 	err     error
 	resets  []uint32        // resets for the peer, written at the next frame boundary
 	waiting map[uint32]bool // the ids in resets: one reset per stream
@@ -251,6 +254,9 @@ func (p *limited) received(typ byte, flags uint16, id uint32) (bool, error) {
 	if t == nil {
 		if flags&yamuxFlagSYN == 0 || flags&yamuxFlagRST != 0 {
 			return false, nil // refused, ended or never opened
+		}
+		if p.closed {
+			return false, nil // nothing would give its slot back
 		}
 		if p.slots[id] != nil || len(p.streams) >= p.l.MaxOpen || !p.l.Admit() {
 			p.refused++
@@ -387,6 +393,9 @@ func (p *limited) Close() error {
 	p.closing.Do(func() {
 		close(p.done)
 		p.mu.Lock()
+		// With the slots, under the same lock: a stream is either admitted
+		// before and found here, or not admitted at all.
+		p.closed = true
 		// A stream the server took keeps its slot until its handler is
 		// done (Done): a closed session does not stop a running handler.
 		n := 0

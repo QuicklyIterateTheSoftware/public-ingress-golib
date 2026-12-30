@@ -387,3 +387,99 @@ func TestManyResetsAtOnceForAPausedHostKeepTheSession(t *testing.T) {
 		t.Fatalf("the session ended: %v", r.lc.Err())
 	}
 }
+
+// lateConn gives its bytes only once it is closed: a Read that the connection
+// answered just before Close, and that is accounted for just after it.
+type lateConn struct {
+	net.Conn
+	reading, closed chan struct{}
+	b               []byte
+}
+
+func (l *lateConn) Read(p []byte) (int, error) {
+	if l.b == nil {
+		return 0, io.EOF
+	}
+	close(l.reading)
+	<-l.closed
+	n := copy(p, l.b)
+	l.b = nil
+	return n, nil
+}
+
+func (l *lateConn) Close() error { close(l.closed); return nil }
+
+func TestAStreamReadAsTheConnectionClosesTakesNoSlot(t *testing.T) {
+	var admitted atomic.Int64
+	c := &lateConn{reading: make(chan struct{}), closed: make(chan struct{}),
+		b: r5frame(yamuxTypeWindowUpd, yamuxFlagSYN, 2, 0, nil)}
+	lc := newLimited(c, Limits{Admit: func() bool { admitted.Add(1); return true }})
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = io.ReadAll(lc) }()
+	<-c.reading
+	_ = lc.Close()
+	<-done
+	if admitted.Load() != 0 || lc.Handed(2) {
+		t.Fatalf("%d streams admitted after the slots were given back", admitted.Load())
+	}
+}
+
+// Whatever comes first of the frames of a stream, the server's Handed and
+// Done, and Close: a slot that was taken comes back once.
+func TestEverySlotComesBackOnceInAnyOrderWithTheClose(t *testing.T) {
+	const streams = 3
+	var late int
+	for round := range 2000 {
+		var admitted, released atomic.Int64
+		a, b := net.Pipe()
+		lc := newLimited(a, Limits{Admit: func() bool { admitted.Add(1); return true }, Release: func() { released.Add(1) }})
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		run := func(f func()) {
+			wg.Add(1)
+			go func() { defer wg.Done(); <-start; f() }()
+		}
+		// The frames as Read hands them on, in the one goroutine that reads.
+		run(func() {
+			for i := range streams {
+				id := uint32(2 + 2*i)
+				_, _ = lc.incoming(r5frame(yamuxTypeWindowUpd, yamuxFlagSYN, id, 0, nil))
+				if (round+i)%3 == 0 {
+					_, _ = lc.incoming(r5frame(yamuxTypeWindowUpd, yamuxFlagRST, id, 0, nil))
+				}
+			}
+		})
+		for i := range streams {
+			id := uint32(2 + 2*i)
+			run(func() {
+				for range 50 {
+					if lc.Handed(id) {
+						runtime.Gosched()
+						lc.Done(id)
+						lc.Done(id)
+						return
+					}
+					runtime.Gosched()
+				}
+			})
+		}
+		run(func() {
+			for range round % 40 {
+				runtime.Gosched()
+			}
+			_ = lc.Close()
+		})
+		close(start)
+		wg.Wait()
+		_ = b.Close()
+		if admitted.Load() != released.Load() || len(lc.slots) != 0 {
+			t.Fatalf("round %d: %d slots taken, %d given back, %d held", round, admitted.Load(), released.Load(), len(lc.slots))
+		}
+		if admitted.Load() < streams {
+			late++
+		}
+	}
+	if late == 0 || late == 2000 {
+		t.Fatalf("the close came before a stream in %d of 2000 rounds: the test shows nothing", late)
+	}
+}
