@@ -33,10 +33,32 @@ ingress, claiming services, and status askers (`qits-deployments`).
   and `QITS_PUBLIC_ENDPOINT_PORT` (`443` or `8443`). When both are unset,
   `Serve` logs one INFO line and returns `nil`. When only one is set or either
   is invalid, `Serve` returns an error immediately.
+- **`QITS_PUBLIC_SESSION_HOST`** (optional): a name with the IPv4 addresses of
+  the ingresses. While the public ingress moves to another node, two of them
+  serve, and each routes only to the services registered at it. `Serve` looks
+  the name up at its start and every 30 s and keeps one session at each
+  address, two at most, on the port of `QITS_PUBLIC_ENDPOINT_PORT`:
+  - Without the variable, or with `Options.Address` set, there is one session,
+    dialled by the public host name, and no lookup. A value that is not a host
+    name is logged as one WARN and then ignored.
+  - While the name has never resolved, there is one session by the public host
+    name. When it resolves, that session is kept if it is at one of the
+    addresses.
+  - When a later lookup fails, the last addresses stay. Only when no session
+    holds a claim is the public host name dialled again.
+  - An address that is gone is not dialled again; its session serves until that
+    ingress ends it. If the address comes back, that session is used again.
+  - Of more than two addresses, those in use are kept, then the lowest are
+    taken, with one WARN.
+  - `Options.Resolver` replaces `net.DefaultResolver` for these lookups, for
+    example in a test.
 - **Session**: TLS 1.3 on the public port with ALPN `public-ingress/1`, verified
   against the system roots (or `Options.Roots`) and authenticated by the
   workload client certificate (never a platform bearer), followed by yamux with
-  the service as the yamux client.
+  the service as the yamux client. The certificate must be that of
+  `QITS_PUBLIC_ENDPOINT_HOST` (or `Options.ServerName`) at every address, never
+  that of the session host. At most `MaxSessions` (2) live at one address and
+  four over all; `MaxStreams` counts over all of them.
 - **Control stream**: JSON lines (`claim`, `release`, `issuer-keys`, `ended`,
   `status`; `claimed`, `refused`, `goaway`, `revoked`, `status` answer).
   Status answers use `StatusMessage` so client-sent `Message` lines never
@@ -54,13 +76,18 @@ ingress, claiming services, and status askers (`qits-deployments`).
 - **Download-key issuers**: Pass `Options.Issuer` (`PublicKeys`, `Ended`, and
   `Issuer.End`). On each session, the ended backlog is sent before
   `issuer-keys` so a restarted ingress knows every ended key before verifying
-  any key of the issuer.
+  any key of the issuer. `End` reaches every session, so a used key is refused
+  at both ingresses. They hear of it some milliseconds apart, and an ingress
+  whose session is broken hears of it only with the backlog of its next
+  session: until then it still accepts the key. So a download key must not be
+  the only protection. `Ended` may be called for two sessions at once.
 - **Reconnect and logging**: Transient drops of a claimed session log at INFO.
   Failed claim attempts log INFO once and escalate to WARN once after 90 s,
-  resetting on recovery.
-- **Graceful shutdown**: On context cancellation, each session sends `release`,
-  keeps accepting for `ReleaseGrace` (default 1 s), drains running requests up
-  to `DrainTimeout` (default 20 s), and closes.
+  resetting on recovery. With a session host this holds for each address, and
+  the lines carry it as `address`.
+- **Graceful shutdown**: On context cancellation, all sessions at the same time
+  send `release`, keep accepting for `ReleaseGrace` (default 1 s), drain
+  running requests up to `DrainTimeout` (default 20 s), and close.
 
 ## Module path
 

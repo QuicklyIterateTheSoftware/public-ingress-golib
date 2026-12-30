@@ -6,7 +6,7 @@
 // like any outside client; nothing dials the service, and public-ingress shares
 // no network with it.
 //
-// Serve holds one session to public-ingress at the host and port the deployer
+// Serve holds a session to public-ingress at the host and port the deployer
 // names in QITS_PUBLIC_ENDPOINT_HOST and QITS_PUBLIC_ENDPOINT_PORT. A session
 // is TLS 1.3 with ALPN public-ingress/1 on the public port, the server checked
 // as any public site is (the system roots, or Options.Roots), the workload
@@ -23,11 +23,19 @@
 //     hands Options.Handler only a request inside a claimed prefix, with the
 //     headers public-ingress could forge replaced, within bounds (guard.go).
 //
-// goaway means: this task is stopping. Serve dials a new session after the
-// backoff, which reaches the task that replaces it, and keeps the old session
-// serving until public-ingress ends it. At most MaxSessions live; a newer one
-// closes the oldest. A lost session is dialled again with backoff (0.5 s
-// doubling to 30 s).
+// Without QITS_PUBLIC_SESSION_HOST that is one session, dialled by the public
+// host name. With it there is one at each IPv4 address of that name, two at
+// most, looked up every 30 s: while public-ingress moves to another node, two
+// of them serve, and each routes only to the services registered at it. The
+// certificate is checked for the public host at every address. An address
+// that is gone is not dialled again; its session serves until that ingress
+// ends it (sessionhost.go).
+//
+// goaway means: this task is stopping. Serve dials a new session at the same
+// place after the backoff, which reaches the task that replaces it, and keeps
+// the old session serving until public-ingress ends it. At most MaxSessions
+// live at one address; a newer one closes the oldest. A lost session is
+// dialled again with backoff (0.5 s doubling to 30 s).
 //
 // When ctx ends, every session sends release, keeps accepting streams for
 // ReleaseGrace (requests public-ingress sent before it saw the release), lets
@@ -51,8 +59,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -82,8 +92,9 @@ const (
 	noClaimWarnGrace    = 90 * time.Second
 )
 
-// MaxSessions is how many sessions live at once: the current one and one
-// that serves on after its goaway. A newer one closes the oldest.
+// MaxSessions is how many sessions live at once at one address of the public
+// ingress: the current one and one that serves on after its goaway. A newer
+// one closes the oldest.
 const MaxSessions = 2
 
 // publicHostLabel is the label of the hosts that serve the public internet:
@@ -126,6 +137,10 @@ type Options struct {
 	DrainTimeout time.Duration
 	// Log defaults to slog.Default().
 	Log *slog.Logger
+	// Resolver looks up QITS_PUBLIC_SESSION_HOST; nil means
+	// net.DefaultResolver. It is not asked without that variable or with
+	// Address set.
+	Resolver Resolver
 
 	// PublicHost is the Host and X-Forwarded-Host the Handler sees. If it is
 	// set, that holds for every request, whatever host the client named.
@@ -179,10 +194,25 @@ type Options struct {
 // port, 443 or 8443 (443 is left out). For any other value Handler sees the
 // host and port of the deployer. If Options.PublicHost is set, Handler sees
 // that for every request.
+//
+// With QITS_PUBLIC_SESSION_HOST it keeps one session at each address of that
+// name (sessionhost.go). A value that is not a host name is logged as one WARN
+// and otherwise ignored. If Options.Address is set, the variable is not read.
 func Serve(ctx context.Context, opts Options) error {
+	c, err := claimerFromEnv(opts)
+	if err != nil || c == nil {
+		return err
+	}
+	c.run(ctx)
+	return nil
+}
+
+// claimerFromEnv is the claimer for the deployer's variables, or nil when they
+// name no public host.
+func claimerFromEnv(opts Options) (*claimer, error) {
 	host, port, err := endpointFromEnv()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if host == "" {
 		log := opts.Log
@@ -190,18 +220,26 @@ func Serve(ctx context.Context, opts Options) error {
 			log = slog.Default()
 		}
 		log.Info("no registration at the public ingress: the deployer named no public host", "variable", EnvEndpointHost)
-		return nil
+		return nil, nil
 	}
-	callerFixedHost := opts.PublicHost != ""
+	callerFixedHost, callerFixedAddress := opts.PublicHost != "", opts.Address != ""
 	c, err := newClaimer(atEndpoint(opts, host, port))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !callerFixedHost {
 		c.hosts = ingressHosts(host)
 	}
-	c.run(ctx)
-	return nil
+	if callerFixedAddress {
+		return c, nil
+	}
+	name, ok := sessionHostFromEnv()
+	if !ok {
+		c.log.Warn("the variable is not a host name and is ignored; one session is kept, dialled by the public host name", "variable", EnvSessionHost, "value", cut(name))
+		return c, nil
+	}
+	c.sessionHost, c.port = name, port
+	return c, nil
 }
 
 // atEndpoint fills the defaults of opts for the public host and port.
@@ -281,35 +319,126 @@ type claimer struct {
 	firstBackoff time.Duration
 	now          func() time.Time
 
-	mu   sync.Mutex
-	live []*yamux.Session
+	// sessionHost names the addresses to register at; "" keeps one session,
+	// dialled at addr. The rest is used only with it (sessionhost.go).
+	sessionHost string
+	port        string
+	resolver    Resolver
+	lookupEvery time.Duration
+
+	mu sync.Mutex
+	// live are the sessions that are open, the oldest first.
+	live []*held
+	// addresses are those dialled now; a session elsewhere is at an address
+	// that is gone.
+	addresses []netip.Addr
 }
 
-// track adds a session and closes the oldest beyond MaxSessions; the
-// returned func forgets it.
-func (c *claimer) track(ys *yamux.Session) func() {
+// target is where a loop dials.
+type target struct {
+	addr netip.Addr // zero: by name
+	dial string     // host:port
+	log  *slog.Logger
+}
+
+// held is one session, from its dial on.
+type held struct {
+	started time.Time
+	// events are its goaway and its end; room for both, so that a session no
+	// loop watches never waits.
+	events chan outcome
+
+	// Guarded by claimer.mu.
+	ys *yamux.Session
+	// at is the address of its ingress; zero without a session host, so that
+	// all sessions count together then.
+	at      netip.Addr
+	claimed bool
+	leaving bool // it had its goaway
+}
+
+// track adds a session and closes the oldest at its address beyond
+// MaxSessions, and the oldest of all beyond maxSessionsInAll, one at an
+// address that is gone first. It refuses when dialling stopped meanwhile while
+// ctx goes on: another loop may be dialling that address already.
+func (c *claimer) track(ctx, dialling context.Context, h *held) bool {
 	c.mu.Lock()
-	c.live = append(c.live, ys)
-	var closing []*yamux.Session
-	for len(c.live) > MaxSessions {
-		closing = append(closing, c.live[0])
-		c.live = c.live[1:]
+	if dialling.Err() != nil && ctx.Err() == nil {
+		c.mu.Unlock()
+		return false
 	}
-	c.mu.Unlock()
-	for _, old := range closing {
-		c.log.Warn("more than two sessions with public-ingress; the oldest is closed", "maxSessions", MaxSessions)
-		_ = old.Close()
+	c.live = append(c.live, h)
+	var closing []*held
+	closeAt := func(i int) {
+		closing = append(closing, c.live[i])
+		c.live = slices.Delete(c.live, i, i+1)
 	}
-	return func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		for i, x := range c.live {
-			if x == ys {
-				c.live = append(c.live[:i], c.live[i+1:]...)
-				return
-			}
+	here := func(x *held) bool { return x.at == h.at }
+	n := 0
+	for _, x := range c.live {
+		if here(x) {
+			n++
 		}
 	}
+	for ; n > MaxSessions; n-- {
+		closeAt(slices.IndexFunc(c.live, here))
+	}
+	excess := len(closing) // those of one address
+	for len(c.live) > maxSessionsInAll {
+		closeAt(max(0, slices.IndexFunc(c.live, func(x *held) bool { return !slices.Contains(c.addresses, x.at) })))
+	}
+	c.mu.Unlock()
+	for i, old := range closing {
+		log := c.log
+		if old.at.IsValid() {
+			log = log.With("address", old.at.String())
+		}
+		if i < excess {
+			log.Warn("more than two sessions with public-ingress; the oldest is closed", "maxSessions", MaxSessions)
+		} else {
+			log.Warn("too many sessions over all addresses of public-ingress; the oldest is closed", "maxSessions", maxSessionsInAll)
+		}
+		_ = old.ys.Close()
+	}
+	return true
+}
+
+func (c *claimer) untrack(h *held) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if i := slices.Index(c.live, h); i >= 0 {
+		c.live = slices.Delete(c.live, i, i+1)
+	}
+}
+
+// takeOver is the newest open session at addr that had no goaway, or nil. By
+// name (the zero Addr) any address will do.
+func (c *claimer) takeOver(addr netip.Addr) *held {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, h := range slices.Backward(c.live) {
+		if !h.leaving && (!addr.IsValid() || h.at == addr) {
+			return h
+		}
+	}
+	return nil
+}
+
+// servingAt reports whether a session that a loop would take over is at addr.
+func (c *claimer) servingAt(addr netip.Addr) bool { return c.takeOver(addr) != nil }
+
+// holdsClaim reports whether any session holds a claim, also one that had its
+// goaway.
+func (c *claimer) holdsClaim() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.ContainsFunc(c.live, func(h *held) bool { return h.claimed })
+}
+
+func (c *claimer) setAddresses(addrs []netip.Addr) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.addresses = addrs
 }
 
 func newClaimer(opts Options) (*claimer, error) {
@@ -367,10 +496,15 @@ func newClaimer(opts Options) (*claimer, error) {
 	log = log.With("prefixes", strings.Join(opts.Prefixes, ","), "publicIngress", opts.Address)
 	instance, _ := os.Hostname()
 	g := newGate(opts.MaxStreams, log)
-	return &claimer{opts: opts, instance: instance, addr: opts.Address, log: log, extra: extra, gate: g}, nil
+	resolver := opts.Resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	return &claimer{opts: opts, instance: instance, addr: opts.Address, log: log, extra: extra, gate: g,
+		resolver: resolver, lookupEvery: lookupInterval}, nil
 }
 
-// outcome is what a session reports to run: a goaway while it still serves,
+// outcome is what a session reports to its loop: a goaway while it still serves,
 // or its end.
 type outcome struct {
 	goaway  bool
@@ -378,16 +512,36 @@ type outcome struct {
 	err     error
 }
 
-// run keeps one session that is not stopping: it dials one, and dials again
-// with backoff when that session's task says goaway or the session ends. A
-// session that said goaway serves on until public-ingress ends it. Every dial
-// waits the backoff, firstBackoff at least, so a host that answers each
-// claim with goaway cannot make the client spin; it doubles to maxBackoff
-// and starts again from firstBackoff only after a session that lasted
-// maxBackoff. When ctx ends, run waits for every session's release and
-// drain.
+// run registers until ctx ends, then waits for every session's release and
+// drain. They all begin with the end of ctx, so together they take one
+// DrainTimeout.
 func (c *claimer) run(ctx context.Context) {
 	defer c.wg.Wait()
+	if c.sessionHost == "" {
+		c.loop(ctx, ctx, target{dial: c.addr, log: c.log}, &outage{})
+		return
+	}
+	c.supervise(ctx)
+}
+
+// outage is the time without a claim of one loop, and what was said of it.
+type outage struct {
+	since  time.Time
+	warned bool
+}
+
+// loop keeps one session at one target that is not stopping: it dials one, and
+// dials again with backoff when that session's task says goaway or the session
+// ends. A session that said goaway serves on until public-ingress ends it.
+// Every dial waits the backoff, firstBackoff at least, so a host that answers
+// each claim with goaway cannot make the client spin; it doubles to maxBackoff
+// and starts again from firstBackoff only after a session that lasted
+// maxBackoff.
+//
+// It begins with a session that is there already, if any. When dialling ends,
+// loop returns and stops a dial or a backoff under way; its sessions live
+// until ctx ends.
+func (c *claimer) loop(ctx, dialling context.Context, to target, out *outage) {
 	initialBackoff := c.firstBackoff
 	if initialBackoff <= 0 {
 		initialBackoff = firstBackoff
@@ -401,56 +555,57 @@ func (c *claimer) run(ctx context.Context) {
 		nowFn = time.Now
 	}
 	backoff := initialBackoff
-	var failingSince time.Time
-	warned := false
 	var lastDrop time.Time
+	h := c.takeOver(to.addr)
 	for {
-		events := make(chan outcome, 2)
-		started := nowFn()
-		c.wg.Add(1)
-		go func() {
-			defer c.wg.Done()
-			claimed, err := c.session(ctx, c.log, func() { events <- outcome{goaway: true} })
-			events <- outcome{claimed: claimed, err: err}
-		}()
+		if h == nil {
+			h = &held{started: nowFn(), events: make(chan outcome, 2)}
+			c.wg.Add(1)
+			go func(h *held) {
+				defer c.wg.Done()
+				claimed, err := c.hold(ctx, dialling, to, h, func() { h.events <- outcome{goaway: true} })
+				h.events <- outcome{claimed: claimed, err: err}
+			}(h)
+		}
+		started := h.started
 		var o outcome
 		select {
-		case <-ctx.Done():
+		case <-dialling.Done():
 			return
-		case o = <-events:
+		case o = <-h.events:
 		}
-		if ctx.Err() != nil {
+		if dialling.Err() != nil {
 			return
 		}
+		h = nil
 		now := nowFn()
 		if (o.goaway || o.claimed) && now.Sub(started) >= maxBackoff {
 			backoff = initialBackoff
 		}
 		if o.goaway || o.claimed {
-			failingSince = time.Time{}
-			warned = false
+			*out = outage{}
 		}
 		if o.goaway {
-			c.log.Info("the public-ingress task is stopping; dialling a new session after the backoff, the old one serves until it ends", "backoff", backoff)
+			to.log.Info("the public-ingress task is stopping; dialling a new session after the backoff, the old one serves until it ends", "backoff", backoff)
 		}
 		switch {
 		case o.claimed && o.err != nil:
 			// A claimed session that dropped: say why, at most once a second.
 			if lastDrop.IsZero() || now.Sub(lastDrop) >= time.Second {
 				lastDrop = now
-				c.log.Info("the session with public-ingress ended; dialling again with backoff", "reason", o.err, "backoff", backoff)
+				to.log.Info("the session with public-ingress ended; dialling again with backoff", "reason", o.err, "backoff", backoff)
 			}
 		case o.err != nil:
-			if failingSince.IsZero() {
-				failingSince = now
-				c.log.Info("no claim on public-ingress; dialling again with backoff. Said once until a claim succeeds.", "error", o.err)
-			} else if !warned && now.Sub(failingSince) >= grace {
-				warned = true
-				c.log.Warn("still no claim on public-ingress; check that public-ingress is up and this service's endpoints.yml prefixes are approved", "error", o.err, "since", failingSince)
+			if out.since.IsZero() {
+				out.since = now
+				to.log.Info("no claim on public-ingress; dialling again with backoff. Said once until a claim succeeds.", "error", o.err)
+			} else if !out.warned && now.Sub(out.since) >= grace {
+				out.warned = true
+				to.log.Warn("still no claim on public-ingress; check that public-ingress is up and this service's endpoints.yml prefixes are approved", "error", o.err, "since", out.since)
 			}
 		}
 		select {
-		case <-ctx.Done():
+		case <-dialling.Done():
 			return
 		case <-time.After(backoff):
 		}
@@ -484,11 +639,13 @@ func (c *control) send(m Message) error {
 	return err
 }
 
-// session runs one session until it ends or ctx ends (then it releases and
-// drains). claimed reports whether the claim was granted. goaway is called
-// once when the task says it is stopping; the session serves on. A goaway
-// before the answer is reported once the claim is granted.
-func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) (claimed bool, err error) {
+// hold dials to and runs the session h there until it ends or ctx ends (then
+// it releases and drains). The end of dialling stops only the dial. claimed
+// reports whether the claim was granted. goaway is called once when the task
+// says it is stopping; the session serves on. A goaway before the answer is
+// reported once the claim is granted.
+func (c *claimer) hold(ctx, dialling context.Context, to target, h *held, goaway func()) (claimed bool, err error) {
+	log := to.log
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 10 * time.Second},
 		Config: &tls.Config{
@@ -499,8 +656,8 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 			NextProtos:           []string{ALPN},
 		},
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	raw, err := dialer.DialContext(dialCtx, "tcp", c.addr)
+	dialCtx, cancel := context.WithTimeout(dialling, 15*time.Second)
+	raw, err := dialer.DialContext(dialCtx, "tcp", to.dial)
 	cancel()
 	if err != nil {
 		return false, fmt.Errorf("publicingress: dial: %w", err)
@@ -526,7 +683,17 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 		return false, err
 	}
 	defer ys.Close()
-	defer c.track(ys)()
+	h.ys = ys
+	if c.sessionHost != "" {
+		h.at = remoteAddr(conn)
+		if !to.addr.IsValid() {
+			log = log.With("address", h.at.String())
+		}
+	}
+	if !c.track(ctx, dialling, h) {
+		return false, errors.New("publicingress: the address is not dialled any more")
+	}
+	defer c.untrack(h)
 	stream, err := ys.OpenStream()
 	if err != nil {
 		return false, fmt.Errorf("publicingress: the control stream did not open: %w", err)
@@ -601,6 +768,9 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 				early = true
 			case OpClaimed:
 				claimed = true
+				c.mu.Lock()
+				h.claimed, h.leaving = true, early
+				c.mu.Unlock()
 				log.Info("claimed public prefixes", "publicIngressTask", cut(m.Task))
 			case OpRefused:
 				stop()
@@ -644,6 +814,9 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 			case OpGoaway:
 				if !movedOn {
 					movedOn = true
+					c.mu.Lock()
+					h.leaving = true
+					c.mu.Unlock()
 					goaway()
 				}
 			case OpRevoked:
